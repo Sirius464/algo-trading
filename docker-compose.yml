@@ -1,0 +1,138 @@
+version: "3.9"
+
+# ═══════════════════════════════════════════════════════════════
+#  Algo-Trading Platform — Docker Compose
+#  Toutes les images : Alpine Linux (empreinte disque minimale)
+#  Limites mémoire calibrées pour 16 Go DDR3 / hardware 2010
+# ═══════════════════════════════════════════════════════════════
+
+# ── Politique de logging partagée ────────────────────────────
+# json-file avec rotation : évite de saturer le SSD 256 Go
+x-logging: &logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# ── Variables communes aux deux services applicatifs ──────────
+x-db-env: &db-env
+  DB_HOST:     postgres
+  DB_PORT:     "5432"
+  DB_USER:     ${POSTGRES_USER:-trading_user}
+  DB_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_prod}
+  DB_NAME:     ${POSTGRES_DB:-trading_db}
+
+services:
+
+  # ────────────────────────────────────────────────────────────
+  #  1. PostgreSQL 16 — Alpine
+  #     NUMERIC/BIGINT exclusivement pour les données financières
+  # ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: trading_postgres
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      POSTGRES_USER:     ${POSTGRES_USER:-trading_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_prod}
+      POSTGRES_DB:       ${POSTGRES_DB:-trading_db}
+    command: >
+      postgres
+        -c shared_buffers=256MB
+        -c work_mem=4MB
+        -c maintenance_work_mem=64MB
+        -c effective_cache_size=512MB
+        -c checkpoint_completion_target=0.9
+        -c wal_buffers=16MB
+        -c max_connections=20
+        -c log_min_duration_statement=500
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./shared/migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - trading_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-trading_user} -d ${POSTGRES_DB:-trading_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ────────────────────────────────────────────────────────────
+  #  2. Go Ingestor
+  #     Binaire statique Alpine — connexion WebSocket Kraken V2
+  # ────────────────────────────────────────────────────────────
+  go-ingestor:
+    build:
+      context:    ./services/go-ingestor
+      dockerfile: Dockerfile
+    container_name: trading_ingestor
+    restart: unless-stopped
+    logging: *logging
+    env_file: ./services/go-ingestor/.env
+    environment:
+      <<: *db-env
+      RECONNECT_DELAY_SECONDS: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - trading_net
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+        reservations:
+          memory: 64M
+
+  # ────────────────────────────────────────────────────────────
+  #  3. Python API — FastAPI / SQLModel / Pandas
+  # ────────────────────────────────────────────────────────────
+  python-api:
+    build:
+      context:    ./services/python-api
+      dockerfile: Dockerfile
+    container_name: trading_api
+    restart: unless-stopped
+    logging: *logging
+    env_file: ./services/python-api/.env
+    environment:
+      <<: *db-env
+      DB_CHUNK_SIZE: "1000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - trading_net
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  trading_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
